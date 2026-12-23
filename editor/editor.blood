@@ -1,0 +1,375 @@
+/// Pure text-buffer editing primitives for the note editor (UTF-8 byte offsets).
+namespace editor
+
+/// Previous UTF-8 scalar boundary before `pos` (clamped to the string).
+pub fn prev_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    if p == 0u64 { return 0u64 }
+    let i = p - 1u64
+    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 { i -= 1u64 }
+    i
+}
+
+/// Next UTF-8 scalar boundary after `pos` (clamped to the string).
+pub fn next_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    if p >= n { return n }
+    let i = p + 1u64
+    while i < n && (s.byte(i) & 0xC0u8) == 0x80u8 { i += 1u64 }
+    i
+}
+
+/// Byte offset of the first character of the line containing `pos`.
+pub fn line_start(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    let i = p
+    while i > 0u64 {
+        if s.byte(i - 1u64) == 10u8 { return i }
+        i -= 1u64
+    }
+    0u64
+}
+
+/// Byte offset just before the newline that ends the line containing `pos` (or end of string).
+pub fn line_end(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    let i = p
+    while i < n {
+        if s.byte(i) == 10u8 { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Zero-based line index containing byte offset `pos`.
+pub fn line_of(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    let line: u64 = 0u64
+    let i: u64 = 0u64
+    while i < p {
+        if s.byte(i) == 10u8 { line += 1u64 }
+        i += 1u64
+    }
+    line
+}
+
+/// Total number of lines (at least 1).
+pub fn line_count(s: str) -> u64 {
+    let n = s.len()
+    let line: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 10u8 { line += 1u64 }
+        i += 1u64
+    }
+    line
+}
+
+/// Display columns from the line start to `pos` (tabs count as 4 columns, scalars as 1).
+pub fn visual_col(s: str, pos: u64) -> u64 {
+    let start = line_start(s, pos)
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    let cols: u64 = 0u64
+    let i = start
+    while i < p {
+        let b = s.byte(i)
+        if b == 9u8 {
+            cols += 4u64
+            i += 1u64
+        } else if (b & 0xC0u8) == 0x80u8 {
+            i += 1u64
+        } else {
+            cols += 1u64
+            i += 1u64
+        }
+    }
+    cols
+}
+
+/// Convert a display column on `line` to a byte offset inside `s`.
+///
+/// The result is always a UTF-8 scalar boundary (or `s.len()`): a column that
+/// falls inside a tab lands on the scalar after the tab, and a column past the
+/// end of the line lands on the line's newline (or end of string).
+pub fn pos_at_line_col(s: str, line: u64, col: u64) -> u64 {
+    let n = s.len()
+    let cur_line: u64 = 0u64
+    let i: u64 = 0u64
+    while cur_line < line && i < n {
+        if s.byte(i) == 10u8 { cur_line += 1u64 }
+        i += 1u64
+    }
+    if cur_line < line { return n }
+    let cols: u64 = 0u64
+    while i < n && s.byte(i) != 10u8 && cols < col {
+        let b = s.byte(i)
+        if b == 9u8 {
+            cols += 4u64
+            i += 1u64
+        } else if (b & 0xC0u8) == 0x80u8 {
+            i += 1u64
+        } else {
+            cols += 1u64
+            i += 1u64
+        }
+    }
+    // If the scalar that reached `col` is multibyte, `i` currently points at its
+    // continuation bytes; advance to the next scalar boundary.
+    while i < n && (s.byte(i) & 0xC0u8) == 0x80u8 { i += 1u64 }
+    i
+}
+
+/// Move the caret one line up/down preserving the display column as closely as possible.
+pub fn move_vertical(s: str, pos: u64, dir: i64) -> u64 {
+    let line = line_of(s, pos)
+    let col = visual_col(s, pos)
+    if dir < 0i64 {
+        if line == 0u64 { return pos }
+        pos_at_line_col(s, line - 1u64, col)
+    } else {
+        let last = line_count(s) - 1u64
+        if line >= last { return pos }
+        pos_at_line_col(s, line + 1u64, col)
+    }
+}
+
+/// Replace bytes `[lo, hi)` of `text` with `ins`.
+pub fn splice(text: str, lo: u64, hi: u64, ins: str) -> str {
+    let n = text.len()
+    let a = if lo > n { n } else { lo }
+    let b0 = if hi > n { n } else { hi }
+    let b = if b0 < a { a } else { b0 }
+    let out: str = ""
+    out.reserve(n - (b - a) + ins.len())
+    if a > 0u64 { out.push(text[0..a]) }
+    out.push(ins)
+    if b < n { out.push(text[b..n]) }
+    out
+}
+
+/// Sorted selection bounds `(start, end)`.
+pub fn sel_range(anchor: u64, caret: u64) -> (u64, u64) {
+    if anchor <= caret { (anchor, caret) } else { (caret, anchor) }
+}
+
+/// Word-ish selection bounds around `pos` (for double-click).
+pub fn word_bounds(s: str, pos: u64) -> (u64, u64) {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    let lo = p
+    while lo > 0u64 {
+        let c = prev_boundary(s, lo)
+        let b = s.byte(c)
+        if is_word_byte(b) { lo = c } else { break }
+    }
+    let hi = p
+    while hi < n {
+        let b = s.byte(hi)
+        if is_word_byte(b) { hi = next_boundary(s, hi) } else { break }
+    }
+    (lo, hi)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+/// One visual (soft-wrapped) editor row.
+@derive(Copy)
+pub struct VisRow {
+    pub line: u64
+    pub start: u64
+    pub end: u64
+    pub col0: u64
+    pub cols: u64
+    pub last: bool
+}
+
+/// Soft-wrap every logical line of `text` to at most `max_cols` display columns.
+/// Prefers breaking just after spaces, tabs, hyphens, commas or semicolons.
+pub fn layout_rows(text: str, max_cols: u64) -> Vec<VisRow> {
+    let rows: Vec<VisRow> = []
+    let limit = if max_cols < 4u64 { 4u64 } else { max_cols }
+    let n = text.len()
+    let line: u64 = 0u64
+    let ls: u64 = 0u64
+    loop {
+        let le = line_end(text, ls)
+        let pos = ls
+        let row_start = ls
+        let col0: u64 = 0u64
+        let cols: u64 = 0u64
+        let bp: u64 = 0u64
+        let bc: u64 = 0u64
+        while pos < le {
+            let b = text.byte(pos)
+            let w: u64 = if b == 9u8 { 4u64 } else if (b & 0xC0u8) == 0x80u8 { 0u64 } else { 1u64 }
+            if cols > 0u64 && cols + w > limit {
+                if bp > row_start && bp < pos {
+                    rows.push(VisRow { line, start: row_start, end: bp, col0, cols: bc, last: false })
+                    pos = bp
+                    row_start = bp
+                    col0 += bc
+                    cols = 0u64
+                    bp = 0u64
+                    bc = 0u64
+                    continue
+                }
+                rows.push(VisRow { line, start: row_start, end: pos, col0, cols, last: false })
+                row_start = pos
+                col0 += cols
+                cols = 0u64
+                bp = 0u64
+                bc = 0u64
+            }
+            cols += w
+            pos += 1u64
+            if w > 0u64 && (b == 32u8 || b == 9u8 || b == 45u8 || b == 44u8 || b == 59u8) {
+                bp = pos
+                bc = cols
+            }
+        }
+        rows.push(VisRow { line, start: row_start, end: le, col0, cols, last: true })
+        if le >= n { break }
+        ls = le + 1u64
+        line += 1u64
+    }
+    rows
+}
+
+/// Visual row index and column within that row for caret byte offset `caret`.
+pub fn caret_row_col(rows: [VisRow], text: str, caret: u64) -> (u64, u64) {
+    if rows.len() == 0u64 { return (0u64, 0u64) }
+    let line = line_of(text, caret)
+    let col = visual_col(text, caret)
+    let fallback: u64 = 0u64
+    let have = false
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.line != line { continue }
+        fallback = i
+        have = true
+        if col >= r.col0 && col < r.col0 + r.cols { return (i, col - r.col0) }
+        if r.last && col <= r.col0 + r.cols { return (i, col - r.col0) }
+    }
+    if have {
+        let r = rows[fallback]
+        return (fallback, if col > r.col0 { col - r.col0 } else { 0u64 })
+    }
+    (0u64, 0u64)
+}
+
+/// Display string for a visual row with tabs expanded to four spaces.
+pub fn row_display(text: str, r: VisRow) -> str {
+    let slice = text[r.start..r.end]
+    if !std.text.contains(slice, "\t") { return slice.clone() }
+    let out: str = std.text.with_capacity(slice.len() + 3u64)
+    let i: u64 = 0u64
+    while i < slice.len() {
+        let b = slice.byte(i)
+        if b == 9u8 {
+            out.push("    ")
+            i += 1u64
+        } else {
+            // Copy the whole scalar so multibyte text is never sliced mid-sequence.
+            let j = i + 1u64
+            while j < slice.len() && (slice.byte(j) & 0xC0u8) == 0x80u8 { j += 1u64 }
+            out.push(slice[i..j].clone())
+            i = j
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Buffer: small mutable editing session built on the primitives above
+// ---------------------------------------------------------------------------
+
+/// Clamp `pos` to `s.len()` and snap it back to the enclosing scalar boundary.
+priv fn clamp_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    if p == 0u64 || p >= n || s.is_char_boundary(p) { p } else { prev_boundary(s, p) }
+}
+
+/// Mutable editing state over UTF-8 text: the buffer plus selection `anchor`
+/// and `caret` byte offsets. `anchor == caret` means the selection is empty.
+/// Offsets are kept on UTF-8 scalar boundaries.
+pub struct Buffer {
+    pub text: str
+    pub anchor: u64
+    pub caret: u64
+}
+
+/// Buffer holding `text` with the caret and anchor at offset 0.
+pub fn Buffer.new(text: str) -> Buffer {
+    Buffer { text: text.clone(), anchor: 0u64, caret: 0u64 }
+}
+
+/// Buffer holding `text` with the caret and anchor at `caret` (clamped to a
+/// scalar boundary at or before the requested offset).
+pub fn Buffer.at(text: str, caret: u64) -> Buffer {
+    let c = clamp_boundary(text, caret)
+    Buffer { text: text.clone(), anchor: c, caret: c }
+}
+
+/// Selected byte range `(lo, hi)`; `(lo, lo)` when the selection is empty.
+pub fn Buffer.selection(b: Buffer) -> (u64, u64) {
+    sel_range(b.anchor, b.caret)
+}
+
+/// True when the anchor and caret differ.
+pub fn Buffer.has_selection(b: Buffer) -> bool {
+    b.anchor != b.caret
+}
+
+/// Set the selection anchor and caret (clamped to scalar boundaries).
+pub fn Buffer.select(mut b: Buffer, anchor: u64, caret: u64) {
+    b.anchor = clamp_boundary(b.text, anchor)
+    b.caret = clamp_boundary(b.text, caret)
+}
+
+/// Replace the selection (or insert at the caret) with `ins`. The selection
+/// collapses to the byte offset just after the inserted text.
+pub fn Buffer.insert(mut b: Buffer, ins: str) {
+    let (lo, hi) = sel_range(b.anchor, b.caret)
+    b.text = splice(b.text, lo, hi, ins)
+    let c = lo + ins.len()
+    b.anchor = c
+    b.caret = c
+}
+
+/// Delete the selection, or the scalar before the caret when the selection is
+/// empty. The selection collapses to the start of the deleted range.
+pub fn Buffer.backspace(mut b: Buffer) {
+    let (lo, hi) = sel_range(b.anchor, b.caret)
+    if lo != hi {
+        b.text = splice(b.text, lo, hi, "")
+        b.anchor = lo
+        b.caret = lo
+    } else if lo > 0u64 {
+        let c = prev_boundary(b.text, lo)
+        b.text = splice(b.text, c, lo, "")
+        b.anchor = c
+        b.caret = c
+    }
+}
+
+/// Delete the selection, or the scalar after the caret when the selection is
+/// empty. The selection collapses to the start of the deleted range.
+pub fn Buffer.delete(mut b: Buffer) {
+    let (lo, hi) = sel_range(b.anchor, b.caret)
+    if lo != hi {
+        b.text = splice(b.text, lo, hi, "")
+    } else if lo < b.text.len() {
+        b.text = splice(b.text, lo, next_boundary(b.text, lo), "")
+    }
+    b.anchor = lo
+    b.caret = lo
+}

@@ -1,0 +1,840 @@
+/// Unit tests for the pure text-editing primitives in `editor`.
+namespace editor_tests
+
+priv fn row_matches(
+    r: editor.VisRow,
+    line: u64,
+    start: u64,
+    end: u64,
+    col0: u64,
+    cols: u64,
+    last: bool
+) -> bool {
+    r.line == line && r.start == start && r.end == end
+        && r.col0 == col0 && r.cols == cols && r.last == last
+}
+
+priv fn caret_at(rows: [editor.VisRow], text: str, caret: u64, row: u64, col: u64) -> bool {
+    let (ri, rc) = editor.caret_row_col(rows, text, caret)
+    ri == row && rc == col
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 scalar boundaries
+// ---------------------------------------------------------------------------
+
+test "prev_boundary steps back one UTF-8 scalar" {
+    let s = "héllo"
+    assert editor.prev_boundary(s, 0u64) == 0u64
+    assert editor.prev_boundary(s, 1u64) == 0u64
+    assert editor.prev_boundary(s, 2u64) == 1u64
+    assert editor.prev_boundary(s, 3u64) == 1u64
+    assert editor.prev_boundary(s, 4u64) == 3u64
+    assert editor.prev_boundary(s, 5u64) == 4u64
+    assert editor.prev_boundary(s, 6u64) == 5u64
+    assert editor.prev_boundary(s, 99u64) == 5u64
+    let emoji = "a😀b"
+    assert editor.prev_boundary(emoji, 0u64) == 0u64
+    assert editor.prev_boundary(emoji, 1u64) == 0u64
+    assert editor.prev_boundary(emoji, 2u64) == 1u64
+    assert editor.prev_boundary(emoji, 3u64) == 1u64
+    assert editor.prev_boundary(emoji, 4u64) == 1u64
+    assert editor.prev_boundary(emoji, 5u64) == 1u64
+    assert editor.prev_boundary(emoji, 6u64) == 5u64
+    assert editor.prev_boundary(emoji, 99u64) == 5u64
+    assert editor.prev_boundary("", 0u64) == 0u64
+    assert editor.prev_boundary("", 7u64) == 0u64
+}
+
+test "next_boundary steps forward one UTF-8 scalar" {
+    let s = "héllo"
+    assert editor.next_boundary(s, 0u64) == 1u64
+    assert editor.next_boundary(s, 1u64) == 3u64
+    assert editor.next_boundary(s, 2u64) == 3u64
+    assert editor.next_boundary(s, 3u64) == 4u64
+    assert editor.next_boundary(s, 4u64) == 5u64
+    assert editor.next_boundary(s, 5u64) == 6u64
+    assert editor.next_boundary(s, 6u64) == 6u64
+    assert editor.next_boundary(s, 99u64) == 6u64
+    let emoji = "a😀b"
+    assert editor.next_boundary(emoji, 0u64) == 1u64
+    assert editor.next_boundary(emoji, 1u64) == 5u64
+    assert editor.next_boundary(emoji, 2u64) == 5u64
+    assert editor.next_boundary(emoji, 3u64) == 5u64
+    assert editor.next_boundary(emoji, 4u64) == 5u64
+    assert editor.next_boundary(emoji, 5u64) == 6u64
+    assert editor.next_boundary(emoji, 6u64) == 6u64
+    assert editor.next_boundary(emoji, 99u64) == 6u64
+    assert editor.next_boundary("", 0u64) == 0u64
+    assert editor.next_boundary("", 4u64) == 0u64
+}
+
+test "boundaries chain across mixed ASCII, two-byte and four-byte scalars" {
+    let s = "aé😀z"
+    assert s.len() == 8u64
+    assert editor.next_boundary(s, 0u64) == 1u64
+    assert editor.next_boundary(s, 1u64) == 3u64
+    assert editor.next_boundary(s, 3u64) == 7u64
+    assert editor.next_boundary(s, 7u64) == 8u64
+    assert editor.prev_boundary(s, 8u64) == 7u64
+    assert editor.prev_boundary(s, 7u64) == 3u64
+    assert editor.prev_boundary(s, 3u64) == 1u64
+    assert editor.prev_boundary(s, 1u64) == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------
+
+test "line_start and line_end" {
+    let s = "ab\ncd\n"
+    assert s.len() == 6u64
+    assert editor.line_start(s, 0u64) == 0u64
+    assert editor.line_start(s, 1u64) == 0u64
+    assert editor.line_start(s, 2u64) == 0u64
+    assert editor.line_start(s, 3u64) == 3u64
+    assert editor.line_start(s, 5u64) == 3u64
+    assert editor.line_start(s, 6u64) == 6u64
+    assert editor.line_start(s, 99u64) == 6u64
+    assert editor.line_end(s, 0u64) == 2u64
+    assert editor.line_end(s, 1u64) == 2u64
+    assert editor.line_end(s, 2u64) == 2u64
+    assert editor.line_end(s, 3u64) == 5u64
+    assert editor.line_end(s, 5u64) == 5u64
+    assert editor.line_end(s, 6u64) == 6u64
+    assert editor.line_end(s, 99u64) == 6u64
+    let u = "héllo\nwörld"
+    assert u.len() == 13u64
+    assert editor.line_start(u, 0u64) == 0u64
+    assert editor.line_start(u, 6u64) == 0u64
+    assert editor.line_start(u, 7u64) == 7u64
+    assert editor.line_start(u, 8u64) == 7u64
+    assert editor.line_start(u, 99u64) == 7u64
+    assert editor.line_end(u, 0u64) == 6u64
+    assert editor.line_end(u, 6u64) == 6u64
+    assert editor.line_end(u, 7u64) == 13u64
+    assert editor.line_end(u, 99u64) == 13u64
+    assert editor.line_start("", 0u64) == 0u64
+    assert editor.line_start("", 50u64) == 0u64
+    assert editor.line_end("", 0u64) == 0u64
+    assert editor.line_end("", 50u64) == 0u64
+}
+
+test "line_of counts newlines before pos" {
+    let s = "ab\ncd\n"
+    assert editor.line_of(s, 0u64) == 0u64
+    assert editor.line_of(s, 2u64) == 0u64
+    assert editor.line_of(s, 3u64) == 1u64
+    assert editor.line_of(s, 4u64) == 1u64
+    assert editor.line_of(s, 5u64) == 1u64
+    assert editor.line_of(s, 6u64) == 2u64
+    assert editor.line_of(s, 99u64) == 2u64
+    let u = "héllo\nwörld"
+    assert editor.line_of(u, 6u64) == 0u64
+    assert editor.line_of(u, 7u64) == 1u64
+    assert editor.line_of(u, 8u64) == 1u64
+    assert editor.line_of(u, 99u64) == 1u64
+    assert editor.line_of("", 0u64) == 0u64
+    assert editor.line_of("", 12u64) == 0u64
+}
+
+test "line_count includes empty lines and trailing newline" {
+    assert editor.line_count("") == 1u64
+    assert editor.line_count("abc") == 1u64
+    assert editor.line_count("a\nb") == 2u64
+    assert editor.line_count("a\n") == 2u64
+    assert editor.line_count("\n") == 2u64
+    assert editor.line_count("\n\n") == 3u64
+    assert editor.line_count("ab\ncd\n") == 3u64
+    assert editor.line_count("héllo\nwörld") == 2u64
+    assert editor.line_count("😀") == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Columns
+// ---------------------------------------------------------------------------
+
+test "visual_col counts ASCII and multibyte scalars" {
+    assert editor.visual_col("abc", 0u64) == 0u64
+    assert editor.visual_col("abc", 1u64) == 1u64
+    assert editor.visual_col("abc", 3u64) == 3u64
+    assert editor.visual_col("abc", 99u64) == 3u64
+    assert editor.visual_col("ab\n  cd", 7u64) == 4u64
+    assert editor.visual_col("ab\n  cd", 3u64) == 0u64
+    assert editor.visual_col("ab\ncd", 5u64) == 2u64
+    assert editor.visual_col("café", 3u64) == 3u64
+    assert editor.visual_col("café", 4u64) == 4u64
+    assert editor.visual_col("café", 5u64) == 4u64
+    assert editor.visual_col("café", 99u64) == 4u64
+    assert editor.visual_col("😀a", 4u64) == 1u64
+    assert editor.visual_col("😀a", 5u64) == 2u64
+    assert editor.visual_col("a😀b", 5u64) == 2u64
+    assert editor.visual_col("a😀b", 6u64) == 3u64
+    assert editor.visual_col("", 0u64) == 0u64
+}
+
+test "visual_col treats tabs as four columns and resets per line" {
+    assert editor.visual_col("a\tb", 0u64) == 0u64
+    assert editor.visual_col("a\tb", 1u64) == 1u64
+    assert editor.visual_col("a\tb", 2u64) == 5u64
+    assert editor.visual_col("a\tb", 3u64) == 6u64
+    assert editor.visual_col("\tx", 1u64) == 4u64
+    assert editor.visual_col("\tx", 2u64) == 5u64
+    assert editor.visual_col("a\tb\ncd", 3u64) == 6u64
+    assert editor.visual_col("a\tb\ncd", 4u64) == 0u64
+    assert editor.visual_col("a\tb\ncd", 5u64) == 1u64
+    assert editor.visual_col("a\tb\ncd", 6u64) == 2u64
+    assert editor.visual_col("a\tb\ncd", 99u64) == 2u64
+}
+
+test "pos_at_line_col maps ASCII columns and clamps past the last line" {
+    let s = "ab\ncd\nef"
+    assert s.len() == 8u64
+    assert editor.pos_at_line_col(s, 0u64, 0u64) == 0u64
+    assert editor.pos_at_line_col(s, 0u64, 1u64) == 1u64
+    assert editor.pos_at_line_col(s, 0u64, 2u64) == 2u64
+    assert editor.pos_at_line_col(s, 0u64, 9u64) == 2u64
+    assert editor.pos_at_line_col(s, 1u64, 0u64) == 3u64
+    assert editor.pos_at_line_col(s, 1u64, 1u64) == 4u64
+    assert editor.pos_at_line_col(s, 1u64, 2u64) == 5u64
+    assert editor.pos_at_line_col(s, 1u64, 9u64) == 5u64
+    assert editor.pos_at_line_col(s, 2u64, 0u64) == 6u64
+    assert editor.pos_at_line_col(s, 2u64, 1u64) == 7u64
+    assert editor.pos_at_line_col(s, 2u64, 2u64) == 8u64
+    assert editor.pos_at_line_col(s, 2u64, 9u64) == 8u64
+    assert editor.pos_at_line_col(s, 3u64, 0u64) == 8u64
+    assert editor.pos_at_line_col(s, 99u64, 0u64) == 8u64
+}
+
+test "pos_at_line_col snaps columns inside a tab to the scalar after it" {
+    let t = "a\tb"
+    assert editor.pos_at_line_col(t, 0u64, 0u64) == 0u64
+    assert editor.pos_at_line_col(t, 0u64, 1u64) == 1u64
+    assert editor.pos_at_line_col(t, 0u64, 2u64) == 2u64
+    assert editor.pos_at_line_col(t, 0u64, 4u64) == 2u64
+    assert editor.pos_at_line_col(t, 0u64, 5u64) == 2u64
+    assert editor.pos_at_line_col(t, 0u64, 6u64) == 3u64
+    assert editor.pos_at_line_col(t, 0u64, 99u64) == 3u64
+    let lead = "\tab"
+    assert editor.pos_at_line_col(lead, 0u64, 1u64) == 1u64
+    assert editor.pos_at_line_col(lead, 0u64, 4u64) == 1u64
+    assert editor.pos_at_line_col(lead, 0u64, 5u64) == 2u64
+    assert editor.pos_at_line_col(lead, 0u64, 6u64) == 3u64
+}
+
+test "pos_at_line_col always returns a UTF-8 scalar boundary" {
+    let h = "héllo"
+    assert editor.pos_at_line_col(h, 0u64, 0u64) == 0u64
+    assert editor.pos_at_line_col(h, 0u64, 1u64) == 1u64
+    assert editor.pos_at_line_col(h, 0u64, 2u64) == 3u64
+    assert editor.pos_at_line_col(h, 0u64, 3u64) == 4u64
+    assert editor.pos_at_line_col(h, 0u64, 4u64) == 5u64
+    assert editor.pos_at_line_col(h, 0u64, 5u64) == 6u64
+    assert editor.pos_at_line_col(h, 0u64, 99u64) == 6u64
+    let m = "aé😀z"
+    assert editor.pos_at_line_col(m, 0u64, 0u64) == 0u64
+    assert editor.pos_at_line_col(m, 0u64, 1u64) == 1u64
+    assert editor.pos_at_line_col(m, 0u64, 2u64) == 3u64
+    assert editor.pos_at_line_col(m, 0u64, 3u64) == 7u64
+    assert editor.pos_at_line_col(m, 0u64, 4u64) == 8u64
+    let line2 = "ab\nhéllo"
+    assert editor.pos_at_line_col(line2, 1u64, 0u64) == 3u64
+    assert editor.pos_at_line_col(line2, 1u64, 1u64) == 4u64
+    assert editor.pos_at_line_col(line2, 1u64, 2u64) == 6u64
+    assert editor.pos_at_line_col(line2, 1u64, 3u64) == 7u64
+    assert editor.pos_at_line_col(line2, 1u64, 5u64) == 9u64
+    let tm = "\té"
+    assert editor.pos_at_line_col(tm, 0u64, 0u64) == 0u64
+    assert editor.pos_at_line_col(tm, 0u64, 1u64) == 1u64
+    assert editor.pos_at_line_col(tm, 0u64, 2u64) == 1u64
+    assert editor.pos_at_line_col(tm, 0u64, 4u64) == 1u64
+    assert editor.pos_at_line_col(tm, 0u64, 5u64) == 3u64
+    assert editor.pos_at_line_col(tm, 0u64, 6u64) == 3u64
+}
+
+test "pos_at_line_col handles empty text and trailing newline" {
+    assert editor.pos_at_line_col("", 0u64, 0u64) == 0u64
+    assert editor.pos_at_line_col("", 0u64, 5u64) == 0u64
+    assert editor.pos_at_line_col("", 1u64, 0u64) == 0u64
+    let t = "ab\n"
+    assert editor.pos_at_line_col(t, 0u64, 2u64) == 2u64
+    assert editor.pos_at_line_col(t, 0u64, 5u64) == 2u64
+    assert editor.pos_at_line_col(t, 1u64, 0u64) == 3u64
+    assert editor.pos_at_line_col(t, 1u64, 5u64) == 3u64
+    assert editor.pos_at_line_col(t, 2u64, 0u64) == 3u64
+}
+
+// ---------------------------------------------------------------------------
+// Vertical movement
+// ---------------------------------------------------------------------------
+
+test "move_vertical preserves the display column across lines" {
+    assert editor.move_vertical("abc\nde\nfgh", 1u64, 1i64) == 5u64
+    assert editor.move_vertical("abc\nde\nfgh", 5u64, -1i64) == 1u64
+    let s = "abc\ndefgh\nxy"
+    assert s.len() == 12u64
+    assert editor.move_vertical(s, 1u64, 1i64) == 5u64
+    assert editor.move_vertical(s, 5u64, 1i64) == 11u64
+    assert editor.move_vertical(s, 11u64, -1i64) == 5u64
+    assert editor.move_vertical(s, 5u64, -1i64) == 1u64
+    assert editor.move_vertical(s, 1u64, -1i64) == 1u64
+    assert editor.move_vertical(s, 0u64, -1i64) == 0u64
+    assert editor.move_vertical(s, 11u64, 1i64) == 11u64
+    assert editor.move_vertical(s, 12u64, 1i64) == 12u64
+}
+
+test "move_vertical clamps shorter target lines and accepts any direction magnitude" {
+    let s = "abc\ndefgh\nxy"
+    assert editor.move_vertical(s, 3u64, 1i64) == 7u64
+    assert editor.move_vertical(s, 7u64, 1i64) == 12u64
+    assert editor.move_vertical(s, 12u64, -1i64) == 6u64
+    assert editor.move_vertical(s, 6u64, -1i64) == 2u64
+    assert editor.move_vertical(s, 1u64, 0i64) == 5u64
+    assert editor.move_vertical(s, 1u64, 2i64) == 5u64
+    assert editor.move_vertical(s, 5u64, -5i64) == 1u64
+}
+
+test "move_vertical uses tab display columns" {
+    let t = "a\tb\n12345"
+    assert t.len() == 9u64
+    assert editor.move_vertical(t, 2u64, 1i64) == 9u64
+    assert editor.move_vertical(t, 9u64, -1i64) == 2u64
+    assert editor.move_vertical(t, 6u64, -1i64) == 2u64
+}
+
+test "move_vertical handles empty text, trailing newline and multibyte targets" {
+    assert editor.move_vertical("", 0u64, 1i64) == 0u64
+    assert editor.move_vertical("", 0u64, -1i64) == 0u64
+    assert editor.move_vertical("abc", 1u64, 1i64) == 1u64
+    assert editor.move_vertical("abc", 1u64, -1i64) == 1u64
+    let e = "ab\n"
+    assert editor.move_vertical(e, 2u64, 1i64) == 3u64
+    assert editor.move_vertical(e, 3u64, -1i64) == 0u64
+    assert editor.move_vertical(e, 3u64, 1i64) == 3u64
+    let u = "ab\nhéllo"
+    assert editor.move_vertical(u, 2u64, 1i64) == 6u64
+    assert editor.move_vertical(u, 6u64, -1i64) == 2u64
+    assert editor.move_vertical(u, 1u64, 1i64) == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// Splice and selection
+// ---------------------------------------------------------------------------
+
+test "splice inserts deletes and replaces byte ranges" {
+    assert editor.splice("hello world", 5u64, 11u64, " blood") == "hello blood"
+    assert editor.splice("hello", 0u64, 0u64, "> ") == "> hello"
+    assert editor.splice("hello", 5u64, 5u64, "!") == "hello!"
+    assert editor.splice("hello", 2u64, 2u64, "XY") == "heXYllo"
+    assert editor.splice("hello", 1u64, 4u64, "i") == "hio"
+    assert editor.splice("hello", 0u64, 5u64, "") == ""
+    assert editor.splice("hello", 0u64, 2u64, "") == "llo"
+    assert editor.splice("hello", 3u64, 5u64, "") == "hel"
+    assert editor.splice("hello", 2u64, 2u64, "") == "hello"
+    assert editor.splice("", 0u64, 0u64, "hi") == "hi"
+    assert editor.splice("", 5u64, 9u64, "hi") == "hi"
+}
+
+test "splice clamps out-of-range and reversed bounds" {
+    assert editor.splice("hello", 99u64, 99u64, "!") == "hello!"
+    assert editor.splice("hello", 2u64, 99u64, "!") == "he!"
+    assert editor.splice("hello", 99u64, 2u64, "!") == "hello!"
+    assert editor.splice("hello", 3u64, 1u64, "X") == "helXlo"
+    assert editor.splice("hello", 0u64, 99u64, "bye") == "bye"
+    assert editor.splice("hello", 0u64, 99u64, "") == ""
+}
+
+test "splice keeps UTF-8 scalars intact" {
+    assert editor.splice("café naïve", 5u64, 6u64, "s") == "cafésnaïve"
+    assert editor.splice("a😀b", 1u64, 5u64, "é") == "aéb"
+    assert editor.splice("a😀b", 0u64, 6u64, "héllo") == "héllo"
+    assert editor.splice("héllo", 1u64, 3u64, "e") == "hello"
+}
+
+test "sel_range returns sorted selection bounds" {
+    let (a1, b1) = editor.sel_range(2u64, 5u64)
+    assert a1 == 2u64 && b1 == 5u64
+    let (a2, b2) = editor.sel_range(5u64, 2u64)
+    assert a2 == 2u64 && b2 == 5u64
+    let (a3, b3) = editor.sel_range(3u64, 3u64)
+    assert a3 == 3u64 && b3 == 3u64
+    let (a4, b4) = editor.sel_range(0u64, 0u64)
+    assert a4 == 0u64 && b4 == 0u64
+    let (a5, b5) = editor.sel_range(10u64, 0u64)
+    assert a5 == 0u64 && b5 == 10u64
+    let (a6, b6) = editor.sel_range(0u64, 10u64)
+    assert a6 == 0u64 && b6 == 10u64
+}
+
+// ---------------------------------------------------------------------------
+// Word bounds
+// ---------------------------------------------------------------------------
+
+test "word_bounds selects ASCII words" {
+    let s = "hello world"
+    let (lo0, hi0) = editor.word_bounds(s, 0u64)
+    assert lo0 == 0u64 && hi0 == 5u64
+    let (lo1, hi1) = editor.word_bounds(s, 3u64)
+    assert lo1 == 0u64 && hi1 == 5u64
+    let (lo2, hi2) = editor.word_bounds(s, 5u64)
+    assert lo2 == 0u64 && hi2 == 5u64
+    let (lo3, hi3) = editor.word_bounds(s, 6u64)
+    assert lo3 == 6u64 && hi3 == 11u64
+    let (lo4, hi4) = editor.word_bounds(s, 8u64)
+    assert lo4 == 6u64 && hi4 == 11u64
+    let (lo5, hi5) = editor.word_bounds(s, 11u64)
+    assert lo5 == 6u64 && hi5 == 11u64
+    let (lo6, hi6) = editor.word_bounds(s, 99u64)
+    assert lo6 == 6u64 && hi6 == 11u64
+}
+
+test "word_bounds stops at punctuation and includes underscore and digits" {
+    let s = "hello world, foo_bar 42"
+    let (lo0, hi0) = editor.word_bounds(s, 11u64)
+    assert lo0 == 6u64 && hi0 == 11u64
+    let (lo1, hi1) = editor.word_bounds(s, 12u64)
+    assert lo1 == 12u64 && hi1 == 12u64
+    let (lo2, hi2) = editor.word_bounds(s, 13u64)
+    assert lo2 == 13u64 && hi2 == 20u64
+    let (lo3, hi3) = editor.word_bounds(s, 16u64)
+    assert lo3 == 13u64 && hi3 == 20u64
+    let (lo4, hi4) = editor.word_bounds(s, 21u64)
+    assert lo4 == 21u64 && hi4 == 23u64
+    let (lo5, hi5) = editor.word_bounds(s, 23u64)
+    assert lo5 == 21u64 && hi5 == 23u64
+    let hy = "well-known"
+    let (lo6, hi6) = editor.word_bounds(hy, 0u64)
+    assert lo6 == 0u64 && hi6 == 4u64
+    let (lo7, hi7) = editor.word_bounds(hy, 4u64)
+    assert lo7 == 0u64 && hi7 == 4u64
+    let (lo8, hi8) = editor.word_bounds(hy, 5u64)
+    assert lo8 == 5u64 && hi8 == 10u64
+    let dots = "..."
+    let (lo9, hi9) = editor.word_bounds(dots, 1u64)
+    assert lo9 == 1u64 && hi9 == 1u64
+}
+
+test "word_bounds groups multibyte scalars into words" {
+    let s = "café naïve"
+    assert s.len() == 12u64
+    let (lo0, hi0) = editor.word_bounds(s, 0u64)
+    assert lo0 == 0u64 && hi0 == 5u64
+    let (lo1, hi1) = editor.word_bounds(s, 3u64)
+    assert lo1 == 0u64 && hi1 == 5u64
+    let (lo2, hi2) = editor.word_bounds(s, 4u64)
+    assert lo2 == 0u64 && hi2 == 5u64
+    let (lo3, hi3) = editor.word_bounds(s, 5u64)
+    assert lo3 == 0u64 && hi3 == 5u64
+    let (lo4, hi4) = editor.word_bounds(s, 6u64)
+    assert lo4 == 6u64 && hi4 == 12u64
+    let (lo5, hi5) = editor.word_bounds(s, 8u64)
+    assert lo5 == 6u64 && hi5 == 12u64
+    let (lo6, hi6) = editor.word_bounds(s, 12u64)
+    assert lo6 == 6u64 && hi6 == 12u64
+    let e = "a😀b"
+    let (lo7, hi7) = editor.word_bounds(e, 3u64)
+    assert lo7 == 0u64 && hi7 == 6u64
+    let (lo8, hi8) = editor.word_bounds("", 5u64)
+    assert lo8 == 0u64 && hi8 == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Soft wrapping
+// ---------------------------------------------------------------------------
+
+test "layout_rows returns one row for an empty string" {
+    let rows = editor.layout_rows("", 10u64)
+    assert rows.len() == 1u64
+    assert row_matches(rows[0], 0u64, 0u64, 0u64, 0u64, 0u64, true)
+}
+
+test "layout_rows keeps lines that fit in a single row" {
+    let rows = editor.layout_rows("hello", 10u64)
+    assert rows.len() == 1u64
+    assert row_matches(rows[0], 0u64, 0u64, 5u64, 0u64, 5u64, true)
+    let exact = editor.layout_rows("abcd", 4u64)
+    assert exact.len() == 1u64
+    assert row_matches(exact[0], 0u64, 0u64, 4u64, 0u64, 4u64, true)
+    let accent = editor.layout_rows("café", 4u64)
+    assert accent.len() == 1u64
+    assert row_matches(accent[0], 0u64, 0u64, 5u64, 0u64, 4u64, true)
+    let emoji = editor.layout_rows("a😀b", 4u64)
+    assert emoji.len() == 1u64
+    assert row_matches(emoji[0], 0u64, 0u64, 6u64, 0u64, 3u64, true)
+}
+
+test "layout_rows hard-wraps long words" {
+    let rows = editor.layout_rows("abcdefghij", 4u64)
+    assert rows.len() == 3u64
+    assert row_matches(rows[0], 0u64, 0u64, 4u64, 0u64, 4u64, false)
+    assert row_matches(rows[1], 0u64, 4u64, 8u64, 4u64, 4u64, false)
+    assert row_matches(rows[2], 0u64, 8u64, 10u64, 8u64, 2u64, true)
+    let even = editor.layout_rows("abcdefgh", 4u64)
+    assert even.len() == 2u64
+    assert row_matches(even[0], 0u64, 0u64, 4u64, 0u64, 4u64, false)
+    assert row_matches(even[1], 0u64, 4u64, 8u64, 4u64, 4u64, true)
+}
+
+test "layout_rows prefers breaking after spaces" {
+    let rows = editor.layout_rows("hello world", 7u64)
+    assert rows.len() == 2u64
+    assert row_matches(rows[0], 0u64, 0u64, 6u64, 0u64, 6u64, false)
+    assert row_matches(rows[1], 0u64, 6u64, 11u64, 6u64, 5u64, true)
+    assert editor.row_display("hello world", rows[0]) == "hello "
+    assert editor.row_display("hello world", rows[1]) == "world"
+    let exact = editor.layout_rows("abc def", 4u64)
+    assert exact.len() == 2u64
+    assert row_matches(exact[0], 0u64, 0u64, 4u64, 0u64, 4u64, false)
+    assert row_matches(exact[1], 0u64, 4u64, 7u64, 4u64, 3u64, true)
+    assert editor.row_display("abc def", exact[0]) == "abc "
+    let two = editor.layout_rows("ab cd", 4u64)
+    assert two.len() == 2u64
+    assert row_matches(two[0], 0u64, 0u64, 3u64, 0u64, 3u64, false)
+    assert row_matches(two[1], 0u64, 3u64, 5u64, 3u64, 2u64, true)
+}
+
+test "layout_rows breaks after hyphens commas and semicolons" {
+    let hy = editor.layout_rows("well-known", 7u64)
+    assert hy.len() == 2u64
+    assert row_matches(hy[0], 0u64, 0u64, 5u64, 0u64, 5u64, false)
+    assert row_matches(hy[1], 0u64, 5u64, 10u64, 5u64, 5u64, true)
+    assert editor.row_display("well-known", hy[0]) == "well-"
+    let mixed = editor.layout_rows("one,two;three", 8u64)
+    assert mixed.len() == 2u64
+    assert row_matches(mixed[0], 0u64, 0u64, 8u64, 0u64, 8u64, false)
+    assert row_matches(mixed[1], 0u64, 8u64, 13u64, 8u64, 5u64, true)
+    assert editor.row_display("one,two;three", mixed[0]) == "one,two;"
+    let later = editor.layout_rows("co-op mode", 8u64)
+    assert later.len() == 2u64
+    assert row_matches(later[0], 0u64, 0u64, 6u64, 0u64, 6u64, false)
+    assert row_matches(later[1], 0u64, 6u64, 10u64, 6u64, 4u64, true)
+    assert editor.row_display("co-op mode", later[0]) == "co-op "
+}
+
+test "layout_rows falls back to hard wrapping for long words" {
+    let rows = editor.layout_rows("ab cdefghij", 6u64)
+    assert rows.len() == 3u64
+    assert row_matches(rows[0], 0u64, 0u64, 3u64, 0u64, 3u64, false)
+    assert row_matches(rows[1], 0u64, 3u64, 9u64, 3u64, 6u64, false)
+    assert row_matches(rows[2], 0u64, 9u64, 11u64, 9u64, 2u64, true)
+    assert editor.row_display("ab cdefghij", rows[0]) == "ab "
+    assert editor.row_display("ab cdefghij", rows[1]) == "cdefgh"
+    assert editor.row_display("ab cdefghij", rows[2]) == "ij"
+}
+
+test "layout_rows counts tabs as four columns" {
+    let rows = editor.layout_rows("\tabcdef", 4u64)
+    assert rows.len() == 3u64
+    assert row_matches(rows[0], 0u64, 0u64, 1u64, 0u64, 4u64, false)
+    assert row_matches(rows[1], 0u64, 1u64, 5u64, 4u64, 4u64, false)
+    assert row_matches(rows[2], 0u64, 5u64, 7u64, 8u64, 2u64, true)
+    let two = editor.layout_rows("ab\tcd", 6u64)
+    assert two.len() == 2u64
+    assert row_matches(two[0], 0u64, 0u64, 3u64, 0u64, 6u64, false)
+    assert row_matches(two[1], 0u64, 3u64, 5u64, 6u64, 2u64, true)
+    let uni = editor.layout_rows("\té", 4u64)
+    assert uni.len() == 2u64
+    assert row_matches(uni[0], 0u64, 0u64, 1u64, 0u64, 4u64, false)
+    assert row_matches(uni[1], 0u64, 1u64, 3u64, 4u64, 1u64, true)
+    assert editor.row_display("\té", uni[0]) == "    "
+    assert editor.row_display("\té", uni[1]) == "é"
+}
+
+test "layout_rows clamps max_cols to at least four" {
+    let two = editor.layout_rows("abcdef", 2u64)
+    assert two.len() == 2u64
+    assert row_matches(two[0], 0u64, 0u64, 4u64, 0u64, 4u64, false)
+    assert row_matches(two[1], 0u64, 4u64, 6u64, 4u64, 2u64, true)
+    let zero = editor.layout_rows("abcdef", 0u64)
+    assert zero.len() == 2u64
+    assert row_matches(zero[0], 0u64, 0u64, 4u64, 0u64, 4u64, false)
+    assert row_matches(zero[1], 0u64, 4u64, 6u64, 4u64, 2u64, true)
+    let four = editor.layout_rows("abcd", 1u64)
+    assert four.len() == 1u64
+    assert row_matches(four[0], 0u64, 0u64, 4u64, 0u64, 4u64, true)
+    let five = editor.layout_rows("abcde", 3u64)
+    assert five.len() == 2u64
+    assert row_matches(five[0], 0u64, 0u64, 4u64, 0u64, 4u64, false)
+    assert row_matches(five[1], 0u64, 4u64, 5u64, 4u64, 1u64, true)
+}
+
+test "layout_rows wraps each logical line and keeps trailing empty lines" {
+    let text = "abcdef\ngh\n"
+    assert text.len() == 10u64
+    let rows = editor.layout_rows(text, 4u64)
+    assert rows.len() == 4u64
+    assert row_matches(rows[0], 0u64, 0u64, 4u64, 0u64, 4u64, false)
+    assert row_matches(rows[1], 0u64, 4u64, 6u64, 4u64, 2u64, true)
+    assert row_matches(rows[2], 1u64, 7u64, 9u64, 0u64, 2u64, true)
+    assert row_matches(rows[3], 2u64, 10u64, 10u64, 0u64, 0u64, true)
+    let blank = editor.layout_rows("a\n\nb", 10u64)
+    assert blank.len() == 3u64
+    assert row_matches(blank[0], 0u64, 0u64, 1u64, 0u64, 1u64, true)
+    assert row_matches(blank[1], 1u64, 2u64, 2u64, 0u64, 0u64, true)
+    assert row_matches(blank[2], 2u64, 3u64, 4u64, 0u64, 1u64, true)
+    let newline = editor.layout_rows("\n", 10u64)
+    assert newline.len() == 2u64
+    assert row_matches(newline[0], 0u64, 0u64, 0u64, 0u64, 0u64, true)
+    assert row_matches(newline[1], 1u64, 1u64, 1u64, 0u64, 0u64, true)
+}
+
+// ---------------------------------------------------------------------------
+// Caret mapping
+// ---------------------------------------------------------------------------
+
+test "caret_row_col maps wrapped rows" {
+    let text = "abcdefghij"
+    let rows = editor.layout_rows(text, 4u64)
+    assert rows.len() == 3u64
+    assert caret_at(rows, text, 0u64, 0u64, 0u64)
+    assert caret_at(rows, text, 3u64, 0u64, 3u64)
+    assert caret_at(rows, text, 4u64, 1u64, 0u64)
+    assert caret_at(rows, text, 7u64, 1u64, 3u64)
+    assert caret_at(rows, text, 8u64, 2u64, 0u64)
+    assert caret_at(rows, text, 9u64, 2u64, 1u64)
+    assert caret_at(rows, text, 10u64, 2u64, 2u64)
+    assert caret_at(rows, text, 99u64, 2u64, 2u64)
+}
+
+test "caret_row_col attributes wrap boundaries to the next row" {
+    let text = "hello world"
+    let rows = editor.layout_rows(text, 7u64)
+    assert caret_at(rows, text, 0u64, 0u64, 0u64)
+    assert caret_at(rows, text, 3u64, 0u64, 3u64)
+    assert caret_at(rows, text, 5u64, 0u64, 5u64)
+    assert caret_at(rows, text, 6u64, 1u64, 0u64)
+    assert caret_at(rows, text, 8u64, 1u64, 2u64)
+    assert caret_at(rows, text, 11u64, 1u64, 5u64)
+    assert caret_at(rows, text, 99u64, 1u64, 5u64)
+    let sp = "ab cd"
+    let srows = editor.layout_rows(sp, 4u64)
+    assert srows.len() == 2u64
+    assert caret_at(srows, sp, 0u64, 0u64, 0u64)
+    assert caret_at(srows, sp, 2u64, 0u64, 2u64)
+    assert caret_at(srows, sp, 3u64, 1u64, 0u64)
+    assert caret_at(srows, sp, 4u64, 1u64, 1u64)
+    assert caret_at(srows, sp, 5u64, 1u64, 2u64)
+    let fit = "abcd"
+    let frows = editor.layout_rows(fit, 4u64)
+    assert caret_at(frows, fit, 0u64, 0u64, 0u64)
+    assert caret_at(frows, fit, 2u64, 0u64, 2u64)
+    assert caret_at(frows, fit, 4u64, 0u64, 4u64)
+    let even = "abcdefgh"
+    let erows = editor.layout_rows(even, 4u64)
+    assert erows.len() == 2u64
+    assert caret_at(erows, even, 0u64, 0u64, 0u64)
+    assert caret_at(erows, even, 4u64, 1u64, 0u64)
+    assert caret_at(erows, even, 8u64, 1u64, 4u64)
+}
+
+test "caret_row_col handles multiple logical lines" {
+    let text = "abcdef\ngh"
+    let rows = editor.layout_rows(text, 4u64)
+    assert rows.len() == 3u64
+    assert caret_at(rows, text, 3u64, 0u64, 3u64)
+    assert caret_at(rows, text, 4u64, 1u64, 0u64)
+    assert caret_at(rows, text, 6u64, 1u64, 2u64)
+    assert caret_at(rows, text, 7u64, 2u64, 0u64)
+    assert caret_at(rows, text, 8u64, 2u64, 1u64)
+    assert caret_at(rows, text, 9u64, 2u64, 2u64)
+    let lead = editor.layout_rows("\nabc", 4u64)
+    assert lead.len() == 2u64
+    assert caret_at(lead, "\nabc", 0u64, 0u64, 0u64)
+    assert caret_at(lead, "\nabc", 1u64, 1u64, 0u64)
+    assert caret_at(lead, "\nabc", 4u64, 1u64, 3u64)
+}
+
+test "caret_row_col handles tabs and multibyte rows" {
+    let text = "a\tbcd"
+    let rows = editor.layout_rows(text, 4u64)
+    assert rows.len() == 3u64
+    assert row_matches(rows[0], 0u64, 0u64, 1u64, 0u64, 1u64, false)
+    assert row_matches(rows[1], 0u64, 1u64, 2u64, 1u64, 4u64, false)
+    assert row_matches(rows[2], 0u64, 2u64, 5u64, 5u64, 3u64, true)
+    assert caret_at(rows, text, 0u64, 0u64, 0u64)
+    assert caret_at(rows, text, 1u64, 1u64, 0u64)
+    assert caret_at(rows, text, 2u64, 2u64, 0u64)
+    assert caret_at(rows, text, 3u64, 2u64, 1u64)
+    assert caret_at(rows, text, 5u64, 2u64, 3u64)
+    assert caret_at(rows, text, 99u64, 2u64, 3u64)
+    let uni = "héllo"
+    let urows = editor.layout_rows(uni, 4u64)
+    assert urows.len() == 2u64
+    assert row_matches(urows[0], 0u64, 0u64, 5u64, 0u64, 4u64, false)
+    assert row_matches(urows[1], 0u64, 5u64, 6u64, 4u64, 1u64, true)
+    assert caret_at(urows, uni, 0u64, 0u64, 0u64)
+    assert caret_at(urows, uni, 3u64, 0u64, 2u64)
+    assert caret_at(urows, uni, 4u64, 0u64, 3u64)
+    assert caret_at(urows, uni, 5u64, 1u64, 0u64)
+    assert caret_at(urows, uni, 6u64, 1u64, 1u64)
+}
+
+test "caret_row_col handles empty rows empty text and mismatched rows" {
+    let empty_rows: Vec<editor.VisRow> = Vec.new()
+    let (ri, rc) = editor.caret_row_col(empty_rows, "abc", 1u64)
+    assert ri == 0u64 && rc == 0u64
+    let blank = editor.layout_rows("", 10u64)
+    assert caret_at(blank, "", 0u64, 0u64, 0u64)
+    let abc = editor.layout_rows("abc", 4u64)
+    assert caret_at(abc, "abc\ndef", 5u64, 0u64, 0u64)
+    let (ri2, rc2) = editor.caret_row_col(abc, "abcdef", 4u64)
+    assert ri2 == 0u64 && rc2 == 4u64
+}
+
+// ---------------------------------------------------------------------------
+// Row display
+// ---------------------------------------------------------------------------
+
+test "row_display expands tabs to four spaces" {
+    let plain = editor.VisRow { line: 0u64, start: 1u64, end: 4u64, col0: 0u64, cols: 3u64, last: true }
+    assert editor.row_display("abcdef", plain) == "bcd"
+    let tabbed = editor.VisRow { line: 0u64, start: 0u64, end: 4u64, col0: 0u64, cols: 7u64, last: true }
+    assert editor.row_display("\tabc", tabbed) == "    abc"
+    let twice = editor.VisRow { line: 0u64, start: 0u64, end: 5u64, col0: 0u64, cols: 11u64, last: true }
+    assert editor.row_display("a\tb\tc", twice) == "a    b    c"
+    let zero = editor.VisRow { line: 0u64, start: 0u64, end: 0u64, col0: 0u64, cols: 0u64, last: true }
+    assert editor.row_display("", zero) == ""
+}
+
+test "row_display keeps UTF-8 intact when expanding tabs" {
+    let first = editor.VisRow { line: 0u64, start: 0u64, end: 3u64, col0: 0u64, cols: 5u64, last: true }
+    assert editor.row_display("\té", first) == "    é"
+    let second = editor.VisRow { line: 0u64, start: 0u64, end: 4u64, col0: 0u64, cols: 6u64, last: true }
+    assert editor.row_display("é\tx", second) == "é    x"
+    let third = editor.VisRow { line: 0u64, start: 0u64, end: 7u64, col0: 0u64, cols: 7u64, last: true }
+    assert editor.row_display("a😀\tb", third) == "a😀    b"
+    let text = "ab\tcafé"
+    let rows = editor.layout_rows(text, 10u64)
+    assert rows.len() == 1u64
+    assert editor.row_display(text, rows[0]) == "ab    café"
+    let wrapped = editor.layout_rows(text, 8u64)
+    assert wrapped.len() == 2u64
+    assert editor.row_display(text, wrapped[0]) == "ab    "
+    assert editor.row_display(text, wrapped[1]) == "café"
+}
+
+// ---------------------------------------------------------------------------
+// Buffer helper
+// ---------------------------------------------------------------------------
+
+test "Buffer construction selection and clamping" {
+    let b = editor.Buffer.new("héllo")
+    assert b.text == "héllo"
+    assert b.caret == 0u64 && b.anchor == 0u64
+    assert !editor.Buffer.has_selection(b)
+    let (lo0, hi0) = editor.Buffer.selection(b)
+    assert lo0 == 0u64 && hi0 == 0u64
+    let end = editor.Buffer.at("héllo", 99u64)
+    assert end.caret == 6u64 && end.anchor == 6u64
+    let mid = editor.Buffer.at("héllo", 2u64)
+    assert mid.caret == 1u64 && mid.anchor == 1u64
+    let ok = editor.Buffer.at("héllo", 3u64)
+    assert ok.caret == 3u64
+    let s = editor.Buffer.at("héllo", 1u64)
+    editor.Buffer.select(mut s, 5u64, 3u64)
+    assert editor.Buffer.has_selection(s)
+    let (lo1, hi1) = editor.Buffer.selection(s)
+    assert lo1 == 3u64 && hi1 == 5u64
+    editor.Buffer.select(mut s, 99u64, 3u64)
+    let (lo2, hi2) = editor.Buffer.selection(s)
+    assert lo2 == 3u64 && hi2 == 6u64
+    editor.Buffer.select(mut s, 2u64, 4u64)
+    assert s.anchor == 1u64 && s.caret == 4u64
+    let (lo3, hi3) = editor.Buffer.selection(s)
+    assert lo3 == 1u64 && hi3 == 4u64
+    editor.Buffer.select(mut s, 3u64, 3u64)
+    assert !editor.Buffer.has_selection(s)
+    assert s.caret == 3u64
+}
+
+test "Buffer insert inserts at the caret and replaces selections" {
+    let b = editor.Buffer.new("hello")
+    editor.Buffer.insert(mut b, "> ")
+    assert b.text == "> hello"
+    assert b.caret == 2u64 && b.anchor == 2u64
+    editor.Buffer.insert(mut b, "there ")
+    assert b.text == "> there hello"
+    assert b.caret == 8u64
+    editor.Buffer.select(mut b, 2u64, 8u64)
+    editor.Buffer.insert(mut b, "world ")
+    assert b.text == "> world hello"
+    assert b.caret == 8u64 && b.anchor == 8u64
+    assert !editor.Buffer.has_selection(b)
+    let rev = editor.Buffer.new("abcdef")
+    editor.Buffer.select(mut rev, 5u64, 1u64)
+    editor.Buffer.insert(mut rev, "X")
+    assert rev.text == "aXf"
+    assert rev.caret == 2u64 && rev.anchor == 2u64
+    let empty = editor.Buffer.new("")
+    editor.Buffer.insert(mut empty, "hé😀")
+    assert empty.text == "hé😀"
+    assert empty.caret == 7u64
+    editor.Buffer.insert(mut empty, "!")
+    assert empty.text == "hé😀!"
+    assert empty.caret == 8u64
+    editor.Buffer.select(mut empty, 7u64, 0u64)
+    editor.Buffer.insert(mut empty, "")
+    assert empty.text == "!"
+    assert empty.caret == 0u64
+}
+
+test "Buffer backspace deletes selection or previous scalar" {
+    let b = editor.Buffer.new("hé😀!")
+    assert b.text.len() == 8u64
+    editor.Buffer.backspace(mut b)
+    assert b.text == "hé😀!" && b.caret == 0u64
+    editor.Buffer.select(mut b, 8u64, 8u64)
+    editor.Buffer.backspace(mut b)
+    assert b.text == "hé😀"
+    assert b.caret == 7u64 && b.anchor == 7u64
+    editor.Buffer.backspace(mut b)
+    assert b.text == "hé"
+    assert b.caret == 3u64
+    editor.Buffer.backspace(mut b)
+    assert b.text == "h"
+    assert b.caret == 1u64
+    editor.Buffer.backspace(mut b)
+    assert b.text == ""
+    assert b.caret == 0u64
+    editor.Buffer.backspace(mut b)
+    assert b.text == "" && b.caret == 0u64
+    let s = editor.Buffer.at("hello world", 11u64)
+    editor.Buffer.select(mut s, 5u64, 11u64)
+    editor.Buffer.backspace(mut s)
+    assert s.text == "hello"
+    assert s.caret == 5u64 && s.anchor == 5u64 && !editor.Buffer.has_selection(s)
+    let r = editor.Buffer.new("abcdef")
+    editor.Buffer.select(mut r, 4u64, 1u64)
+    editor.Buffer.backspace(mut r)
+    assert r.text == "aef"
+    assert r.caret == 1u64 && r.anchor == 1u64
+}
+
+test "Buffer delete removes selection or next scalar" {
+    let b = editor.Buffer.new("hé😀!")
+    editor.Buffer.delete(mut b)
+    assert b.text == "é😀!"
+    assert b.caret == 0u64 && b.anchor == 0u64
+    editor.Buffer.delete(mut b)
+    assert b.text == "😀!"
+    editor.Buffer.delete(mut b)
+    assert b.text == "!"
+    editor.Buffer.delete(mut b)
+    assert b.text == ""
+    assert b.caret == 0u64
+    editor.Buffer.delete(mut b)
+    assert b.text == ""
+    let s = editor.Buffer.at("hello world", 5u64)
+    editor.Buffer.select(mut s, 5u64, 11u64)
+    editor.Buffer.delete(mut s)
+    assert s.text == "hello"
+    assert s.caret == 5u64 && s.anchor == 5u64
+    let mid = editor.Buffer.at("abcdef", 2u64)
+    editor.Buffer.delete(mut mid)
+    assert mid.text == "abdef"
+    assert mid.caret == 2u64 && mid.anchor == 2u64
+    let rev = editor.Buffer.new("abcdef")
+    editor.Buffer.select(mut rev, 4u64, 1u64)
+    editor.Buffer.delete(mut rev)
+    assert rev.text == "aef" && rev.caret == 1u64 && rev.anchor == 1u64
+}
